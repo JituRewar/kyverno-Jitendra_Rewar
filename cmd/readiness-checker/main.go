@@ -11,6 +11,7 @@ import (
 	"os"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -79,7 +80,7 @@ func deleteWebhooks(ctx context.Context, clientset kubernetes.Interface, label s
 		return fmt.Errorf("failed to fetch mutating webhook configurations: %w", err)
 	}
 	for _, mw := range mwCfgs.Items {
-		if err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, mw.Name, metav1.DeleteOptions{}); err != nil {
+		if err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, mw.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("failed to delete mutating webhook configuration %q: %w", mw.Name, err))
 		}
 	}
@@ -89,7 +90,7 @@ func deleteWebhooks(ctx context.Context, clientset kubernetes.Interface, label s
 		return fmt.Errorf("failed to fetch validating webhook configurations: %w", err)
 	}
 	for _, vw := range vwCfgs.Items {
-		if err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, vw.Name, metav1.DeleteOptions{}); err != nil {
+		if err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, vw.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("failed to delete validating webhook configuration %q: %w", vw.Name, err))
 		}
 	}
@@ -113,6 +114,11 @@ func runScaleDeploy() {
 		os.Exit(1)
 	}
 
+	if err := validateReplicas(replicas); err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+
 	clientset, err := getKubernetesClient()
 	if err != nil {
 		fmt.Printf("Failed to create Kubernetes client: %v\n", err)
@@ -125,9 +131,16 @@ func runScaleDeploy() {
 	}
 }
 
-func scaleDeploy(ctx context.Context, clientset kubernetes.Interface, namespace, label string, replicas int) error {
+func validateReplicas(replicas int) error {
 	if replicas < 0 || replicas > math.MaxInt32 {
 		return fmt.Errorf("passed replica count is not in the allowed range, must be between zero and %d. got: %d", math.MaxInt32, replicas)
+	}
+	return nil
+}
+
+func scaleDeploy(ctx context.Context, clientset kubernetes.Interface, namespace, label string, replicas int) error {
+	if err := validateReplicas(replicas); err != nil {
+		return err
 	}
 
 	depls, err := clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{LabelSelector: label})

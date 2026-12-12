@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -242,6 +244,54 @@ func TestDeleteWebhooks(t *testing.T) {
 			t.Fatalf("expected joined error containing %v and %v, got %v", mwErr, vwErr, err)
 		}
 	})
+
+	t.Run("propagates mutating webhook list error", func(t *testing.T) {
+		listErr := errors.New("mw list failed")
+		errClientset := fake.NewClientset()
+		errClientset.PrependReactor("list", "mutatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, listErr
+		})
+
+		err := deleteWebhooks(context.Background(), errClientset, labelSelector)
+		if !errors.Is(err, listErr) {
+			t.Fatalf("expected error %v, got %v", listErr, err)
+		}
+	})
+
+	t.Run("propagates validating webhook list error and keeps mutating webhook deletion", func(t *testing.T) {
+		listErr := errors.New("vw list failed")
+		errClientset := fake.NewClientset(mwMatch.DeepCopy(), vwMatch.DeepCopy())
+		errClientset.PrependReactor("list", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, listErr
+		})
+
+		err := deleteWebhooks(context.Background(), errClientset, labelSelector)
+		if !errors.Is(err, listErr) {
+			t.Fatalf("expected error %v, got %v", listErr, err)
+		}
+
+		mws, listMWErr := errClientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(context.Background(), metav1.ListOptions{})
+		if listMWErr != nil {
+			t.Fatalf("failed to list mutating webhook configurations: %v", listMWErr)
+		}
+		if len(mws.Items) != 0 {
+			t.Fatalf("expected mutating webhook configurations to be deleted, got %v", mws.Items)
+		}
+	})
+
+	t.Run("treats not found deletion errors as success", func(t *testing.T) {
+		notFoundClientset := fake.NewClientset(mwMatch.DeepCopy(), vwMatch.DeepCopy())
+		notFoundClientset.PrependReactor("delete", "mutatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(admissionregistrationv1.Resource("mutatingwebhookconfigurations"), mwMatch.Name)
+		})
+		notFoundClientset.PrependReactor("delete", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewNotFound(admissionregistrationv1.Resource("validatingwebhookconfigurations"), vwMatch.Name)
+		})
+
+		if err := deleteWebhooks(context.Background(), notFoundClientset, labelSelector); err != nil {
+			t.Fatalf("expected nil error on NotFound, got %v", err)
+		}
+	})
 }
 
 func TestScaleDeploy(t *testing.T) {
@@ -255,59 +305,76 @@ func TestScaleDeploy(t *testing.T) {
 	})
 
 	t.Run("scales matching deployments only", func(t *testing.T) {
-		matchDeploy := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "kyverno-admission-controller",
-				Namespace: "kyverno",
-				Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
-			},
-			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
-		}
-		otherLabelDeploy := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "other-deploy",
-				Namespace: "kyverno",
-				Labels:    map[string]string{"app.kubernetes.io/part-of": "other"},
-			},
-			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
-		}
-		otherNSDeploy := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "kyverno-other-ns",
-				Namespace: "default",
-				Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
-			},
-			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
-		}
+		for _, targetReplicas := range []int{0, 2} {
+			t.Run(fmt.Sprintf("replicas=%d", targetReplicas), func(t *testing.T) {
+				matchDeploy := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "kyverno-admission-controller",
+						Namespace: "kyverno",
+						Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
+					},
+					Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
+				}
+				otherLabelDeploy := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "other-deploy",
+						Namespace: "kyverno",
+						Labels:    map[string]string{"app.kubernetes.io/part-of": "other"},
+					},
+					Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
+				}
+				otherNSDeploy := &appsv1.Deployment{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "kyverno-other-ns",
+						Namespace: "default",
+						Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
+					},
+					Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
+				}
 
-		clientset := fake.NewClientset(matchDeploy, otherLabelDeploy, otherNSDeploy)
+				clientset := fake.NewClientset(matchDeploy, otherLabelDeploy, otherNSDeploy)
 
-		if err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", 0); err != nil {
-			t.Fatalf("scaleDeploy returned unexpected error: %v", err)
-		}
+				if err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", targetReplicas); err != nil {
+					t.Fatalf("scaleDeploy returned unexpected error: %v", err)
+				}
 
-		gotMatch, err := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), matchDeploy.Name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("failed to get matched deployment: %v", err)
-		}
-		if gotMatch.Spec.Replicas == nil || *gotMatch.Spec.Replicas != 0 {
-			t.Fatalf("expected matched deployment replicas to be 0, got %v", gotMatch.Spec.Replicas)
-		}
+				gotMatch, err := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), matchDeploy.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("failed to get matched deployment: %v", err)
+				}
+				if gotMatch.Spec.Replicas == nil || *gotMatch.Spec.Replicas != int32(targetReplicas) {
+					t.Fatalf("expected matched deployment replicas to be %d, got %v", targetReplicas, gotMatch.Spec.Replicas)
+				}
 
-		gotOtherLabel, err := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), otherLabelDeploy.Name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("failed to get other-label deployment: %v", err)
-		}
-		if gotOtherLabel.Spec.Replicas == nil || *gotOtherLabel.Spec.Replicas != 3 {
-			t.Fatalf("expected other-label deployment replicas to remain 3, got %v", gotOtherLabel.Spec.Replicas)
-		}
+				gotOtherLabel, err := clientset.AppsV1().Deployments("kyverno").Get(context.Background(), otherLabelDeploy.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("failed to get other-label deployment: %v", err)
+				}
+				if gotOtherLabel.Spec.Replicas == nil || *gotOtherLabel.Spec.Replicas != 3 {
+					t.Fatalf("expected other-label deployment replicas to remain 3, got %v", gotOtherLabel.Spec.Replicas)
+				}
 
-		gotOtherNS, err := clientset.AppsV1().Deployments("default").Get(context.Background(), otherNSDeploy.Name, metav1.GetOptions{})
-		if err != nil {
-			t.Fatalf("failed to get other-ns deployment: %v", err)
+				gotOtherNS, err := clientset.AppsV1().Deployments("default").Get(context.Background(), otherNSDeploy.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("failed to get other-ns deployment: %v", err)
+				}
+				if gotOtherNS.Spec.Replicas == nil || *gotOtherNS.Spec.Replicas != 3 {
+					t.Fatalf("expected other-ns deployment replicas to remain 3, got %v", gotOtherNS.Spec.Replicas)
+				}
+			})
 		}
-		if gotOtherNS.Spec.Replicas == nil || *gotOtherNS.Spec.Replicas != 3 {
-			t.Fatalf("expected other-ns deployment replicas to remain 3, got %v", gotOtherNS.Spec.Replicas)
+	})
+
+	t.Run("propagates deployment list error", func(t *testing.T) {
+		listErr := errors.New("deployment list failed")
+		clientset := fake.NewClientset()
+		clientset.PrependReactor("list", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, listErr
+		})
+
+		err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", 0)
+		if !errors.Is(err, listErr) {
+			t.Fatalf("expected error %v, got %v", listErr, err)
 		}
 	})
 

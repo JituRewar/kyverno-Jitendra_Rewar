@@ -225,6 +225,23 @@ func TestDeleteWebhooks(t *testing.T) {
 	if len(vws.Items) != 1 || vws.Items[0].Name != vwOther.Name {
 		t.Fatalf("expected only %q to remain, got %v", vwOther.Name, vws.Items)
 	}
+
+	t.Run("propagates deletion errors", func(t *testing.T) {
+		mwErr := errors.New("mw delete failed")
+		vwErr := errors.New("vw delete failed")
+		errClientset := fake.NewClientset(mwMatch.DeepCopy(), vwMatch.DeepCopy())
+		errClientset.PrependReactor("delete", "mutatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, mwErr
+		})
+		errClientset.PrependReactor("delete", "validatingwebhookconfigurations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, vwErr
+		})
+
+		err := deleteWebhooks(context.Background(), errClientset, labelSelector)
+		if !errors.Is(err, mwErr) || !errors.Is(err, vwErr) {
+			t.Fatalf("expected joined error containing %v and %v, got %v", mwErr, vwErr, err)
+		}
+	})
 }
 
 func TestScaleDeploy(t *testing.T) {
@@ -291,6 +308,27 @@ func TestScaleDeploy(t *testing.T) {
 		}
 		if gotOtherNS.Spec.Replicas == nil || *gotOtherNS.Spec.Replicas != 3 {
 			t.Fatalf("expected other-ns deployment replicas to remain 3, got %v", gotOtherNS.Spec.Replicas)
+		}
+	})
+
+	t.Run("propagates deployment update errors", func(t *testing.T) {
+		updateErr := errors.New("update conflict")
+		deploy := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kyverno-admission-controller",
+				Namespace: "kyverno",
+				Labels:    map[string]string{"app.kubernetes.io/part-of": "kyverno"},
+			},
+			Spec: appsv1.DeploymentSpec{Replicas: int32Ptr(3)},
+		}
+		clientset := fake.NewClientset(deploy)
+		clientset.PrependReactor("update", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, updateErr
+		})
+
+		err := scaleDeploy(context.Background(), clientset, "kyverno", "app.kubernetes.io/part-of=kyverno", 0)
+		if !errors.Is(err, updateErr) {
+			t.Fatalf("expected error %v, got %v", updateErr, err)
 		}
 	})
 }

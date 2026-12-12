@@ -72,12 +72,16 @@ func runDeleteWebhooks() {
 }
 
 func deleteWebhooks(ctx context.Context, clientset kubernetes.Interface, label string) error {
+	var errs []error
+
 	mwCfgs, err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().List(ctx, metav1.ListOptions{LabelSelector: label})
 	if err != nil {
 		return fmt.Errorf("failed to fetch mutating webhook configurations: %w", err)
 	}
 	for _, mw := range mwCfgs.Items {
-		_ = clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, mw.Name, metav1.DeleteOptions{})
+		if err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Delete(ctx, mw.Name, metav1.DeleteOptions{}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete mutating webhook configuration %q: %w", mw.Name, err))
+		}
 	}
 
 	vwCfgs, err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{LabelSelector: label})
@@ -85,9 +89,11 @@ func deleteWebhooks(ctx context.Context, clientset kubernetes.Interface, label s
 		return fmt.Errorf("failed to fetch validating webhook configurations: %w", err)
 	}
 	for _, vw := range vwCfgs.Items {
-		_ = clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, vw.Name, metav1.DeleteOptions{})
+		if err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Delete(ctx, vw.Name, metav1.DeleteOptions{}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete validating webhook configuration %q: %w", vw.Name, err))
+		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func runScaleDeploy() {
@@ -129,16 +135,17 @@ func scaleDeploy(ctx context.Context, clientset kubernetes.Interface, namespace,
 		return fmt.Errorf("failed to fetch deployments with the specified label (%v): %w", label, err)
 	}
 
+	var errs []error
 	for _, d := range depls.Items {
 		// #nosec G115
 		replicaI32 := int32(replicas)
 		d.Spec.Replicas = &replicaI32
 		_, err := clientset.AppsV1().Deployments(namespace).Update(ctx, &d, metav1.UpdateOptions{})
 		if err != nil {
-			fmt.Printf("failed to scale deployment %v to %d: %v\n", d.Name, replicas, err)
+			errs = append(errs, fmt.Errorf("failed to scale deployment %v to %d: %w", d.Name, replicas, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func runCheckEndpoints() {
